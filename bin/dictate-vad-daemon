@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Live (VAD-segmented) dictation daemon.
+# - ffmpeg captures mic continuously
+# - sox splits the stream into utterances by silence (1.5s of <0.5%)
+# - inotify watches for completed chunks; each is transcribed by whisper.cpp
+#   and typed into the focused window via wtype, in order.
+
+set -uo pipefail
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+
+CHUNKDIR=/tmp/dictate-vad
+WHISPER_BIN="${DICTATE_WHISPER_BIN:-/usr/bin/whisper-cli}"
+MODEL="${DICTATE_MODEL:-/usr/share/whisper.cpp-model-large-v3-turbo-q5_0/ggml-large-v3-turbo-q5_0.bin}"
+LANG="${DICTATE_LANG:-auto}"
+NOTIFY_TAG="dictate"
+
+notify() {
+    notify-send -t "$1" -h "string:x-canonical-private-synchronous:$NOTIFY_TAG" "$2"
+}
+
+HEADSET_PLUGGED=$(pactl list cards 2>/dev/null | grep 'type: Headset' | grep -v 'not available')
+SOURCE="${DICTATE_SOURCE:-$(pactl list short sources 2>/dev/null | awk -v plugged="$HEADSET_PLUGGED" '
+    $2 ~ /HeadsetMic/ { h=$2 }
+    $2 ~ /BuiltinMic/ { b=$2 }
+    END { print (plugged != "" && h ? h : b) }
+')}"
+
+if [[ -z "$SOURCE" ]]; then
+    notify 3000 "❌ No microphone source"
+    exit 1
+fi
+
+mkdir -p "$CHUNKDIR"
+rm -f "$CHUNKDIR"/chunk_*.wav
+
+# Pipeline runs in this same process group (we were started under setsid by
+# the toggle script), so killing the group from outside reaps all of these.
+ffmpeg -loglevel error -y -f pulse -i "$SOURCE" -ar 16000 -ac 1 -f wav - 2>/dev/null \
+    | sox -t wav - "$CHUNKDIR/chunk_001.wav" \
+        silence 1 0.1 0.5% 1 1.5 0.5% \
+        : newfile : restart 2>/dev/null &
+
+notify 2500 "🔴 Live dictation ON — mic: ${SOURCE##*.}"
+
+# Process completed chunks in order. close_write fires when sox closes a
+# chunk (= utterance complete). Sequential `read` keeps insertion order.
+inotifywait -q -m -e close_write --format '%f' "$CHUNKDIR" 2>/dev/null \
+| while read -r fname; do
+    [[ "$fname" =~ ^chunk_[0-9]+\.wav$ ]] || continue
+    chunk="$CHUNKDIR/$fname"
+    [[ -s "$chunk" ]] || { rm -f "$chunk"; continue; }
+
+    TEXT=$("$WHISPER_BIN" -m "$MODEL" -f "$chunk" -nt -l "$LANG" --no-prints 2>/dev/null \
+            | tr '\n' ' ' \
+            | sed -E 's/\[BLANK_AUDIO\]//g; s/\[ Silence \]//g; s/\(.*\)//g; s/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g')
+
+    rm -f "$chunk"
+    [[ -z "$TEXT" ]] && continue
+
+    wtype -- "$TEXT " 2>>/tmp/dictate-vad.log || \
+        printf '%s ' "$TEXT" | wl-copy 2>/dev/null
+done

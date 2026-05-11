@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Toggle the live VAD-dictation daemon. Starts it under setsid so we can
+# kill the whole process group (ffmpeg + sox + inotifywait + whisper-cli)
+# cleanly on the next toggle.
+
+set -uo pipefail
+
+PIDFILE=/tmp/dictate-vad.pgid
+DAEMON="${DICTATE_VAD_DAEMON:-$(command -v dictate-vad-daemon || true)}"
+NOTIFY_TAG="dictate"
+
+if [[ -z "$DAEMON" || ! -x "$DAEMON" ]]; then
+    notify-send -u critical "Dictation: dictate-vad-daemon not found in PATH"
+    exit 1
+fi
+
+notify() {
+    notify-send -t "$1" -h "string:x-canonical-private-synchronous:$NOTIFY_TAG" "$2"
+}
+
+if [[ -f "$PIDFILE" ]]; then
+    PGID=$(cat "$PIDFILE")
+    rm -f "$PIDFILE"
+    if [[ -n "$PGID" ]] && kill -0 "-$PGID" 2>/dev/null; then
+        kill -TERM "-$PGID" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do
+            kill -0 "-$PGID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "-$PGID" 2>/dev/null || true
+    fi
+    notify 1500 "🛑 Live dictation OFF"
+    exit 0
+fi
+
+# Start in a fresh session so its PID == PGID, and we can signal the whole
+# group later via `kill -- -<pgid>`.
+setsid bash -c "echo \$\$ > '$PIDFILE'; exec '$DAEMON'" \
+    </dev/null >>/tmp/dictate-vad.log 2>&1 &
+disown

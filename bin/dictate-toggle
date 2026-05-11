@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Push-to-toggle dictation: press once to start recording, press again to
+# stop, transcribe with whisper.cpp and inject the text via wtype.
+
+set -uo pipefail
+
+# wtype uses iconv to decode argv; if launched from a WM keybind without
+# LC_ALL set, non-ASCII (e.g. Cyrillic) input fails with "Failed to deencode
+# input argv". Force a UTF-8 locale unconditionally.
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+
+PIDFILE=/tmp/dictate.pid
+WAV=/tmp/dictate.wav
+WHISPER_BIN="${DICTATE_WHISPER_BIN:-/usr/bin/whisper-cli}"
+MODEL="${DICTATE_MODEL:-/usr/share/whisper.cpp-model-large-v3-turbo-q5_0/ggml-large-v3-turbo-q5_0.bin}"
+LANG="${DICTATE_LANG:-auto}"
+NOTIFY_TAG="dictate"
+
+# Pick a real input source. Prefer a headset mic only when the card reports
+# the headset jack as actually plugged in — on some codecs (e.g. Apple T2)
+# the HeadsetMic source is always exposed by PipeWire and records silence
+# when nothing is in the jack. Fall back to the built-in mic. Never the
+# Loopback (which may be the system default for OBS-style routing).
+HEADSET_PLUGGED=$(pactl list cards 2>/dev/null | grep 'type: Headset' | grep -v 'not available')
+SOURCE="${DICTATE_SOURCE:-$(pactl list short sources 2>/dev/null | awk -v plugged="$HEADSET_PLUGGED" '
+    $2 ~ /HeadsetMic/   { headset = $2 }
+    $2 ~ /BuiltinMic/   { builtin = $2 }
+    END { print (plugged != "" && headset ? headset : builtin) }
+')}"
+
+if [[ -z "$SOURCE" ]]; then
+    notify-send -u critical "Dictation: no microphone source found"
+    exit 1
+fi
+
+notify() {
+    notify-send -t "$1" -h "string:x-canonical-private-synchronous:$NOTIFY_TAG" "$2"
+}
+
+RUNNING_PID=$(pgrep -nf "ffmpeg.*${WAV//./\\.}" || true)
+
+if [[ -n "$RUNNING_PID" ]]; then
+    rm -f "$PIDFILE"
+    kill -INT "$RUNNING_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        kill -0 "$RUNNING_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL "$RUNNING_PID" 2>/dev/null || true
+
+    if [[ ! -s "$WAV" ]]; then
+        notify 2000 "❌ Empty recording"
+        exit 1
+    fi
+
+    notify 0 "🧠 Transcribing..."
+
+    TEXT=$("$WHISPER_BIN" -m "$MODEL" -f "$WAV" -nt -l "$LANG" --no-prints 2>/dev/null \
+            | tr '\n' ' ' \
+            | sed -E 's/\[BLANK_AUDIO\]//g; s/\[ Silence \]//g; s/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g')
+
+    if [[ -z "$TEXT" ]]; then
+        notify 2000 "🤐 Nothing transcribed"
+        exit 0
+    fi
+
+    if ! wtype -- "$TEXT" 2>>/tmp/dictate.log; then
+        printf '%s\n' "$TEXT" | wl-copy 2>>/tmp/dictate.log || true
+        notify 4000 "⚠ wtype failed — copied to clipboard:\n${TEXT:0:120}"
+        echo "wtype failed at $(date) for text: $TEXT" >>/tmp/dictate.log
+        exit 1
+    fi
+    notify 1500 "✓ ${TEXT:0:120}"
+else
+    rm -f "$WAV" "$PIDFILE"
+    notify 0 "🎙 Recording (${SOURCE##*.})...  (press hotkey again to stop)"
+    exec ffmpeg -loglevel error -y -f pulse -i "$SOURCE" \
+        -ar 16000 -ac 1 -acodec pcm_s16le "$WAV" </dev/null >/dev/null 2>&1
+fi
